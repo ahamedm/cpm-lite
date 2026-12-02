@@ -32,12 +32,16 @@ export interface ModelSource {
   name: string;
   description: string;
   grain: string;
-  grain_key: string;
+  grain_keys: string[];
   grain_unique: boolean;
+  grain_distinct_count: number;
   row_count: number;
   refreshed_at: string;
   columns: ModelSourceColumn[];
   relationships: ModelSourceRelationship[];
+  /** Governed Gold sources can be published; CSV uploads are preview-only. */
+  kind: 'governed' | 'csv';
+  publish_supported: boolean;
 }
 
 export interface ModelPreviewColumn {
@@ -64,7 +68,41 @@ export interface ModelPreview {
   generated_at: string;
 }
 
-interface SourceDefinition {
+export interface SourceDefinition {
+  source_id: string;
+  name: string;
+  description: string;
+  grain: string;
+  grain_keys: string[];
+  relationships: ModelSourceRelationship[];
+  relation: SourceRelation;
+  kind: 'governed' | 'csv';
+  publish_supported: boolean;
+}
+
+/**
+ * A source is either a governed schema-qualified table in the analytical
+ * snapshot or a Parquet file materialised from an uploaded CSV. Parquet keeps
+ * the analytical DuckDB file under Cube's single-writer lock; the API only
+ * reads the file.
+ */
+export type SourceRelation =
+  | { kind: 'table'; table: string }
+  | { kind: 'parquet'; path: string };
+
+export type SourceResolver = (
+  sourceId: string,
+  user: AuthUser | null
+) => Promise<SourceDefinition | null>;
+
+interface ColumnMeta {
+  label: string;
+  role: ModelSourceColumn['suggested_role'];
+  aggregation?: string | null;
+  format?: string | null;
+}
+
+interface GovernedSourceInput {
   source_id: string;
   table: string;
   name: string;
@@ -74,14 +112,21 @@ interface SourceDefinition {
   relationships: ModelSourceRelationship[];
 }
 
-interface ColumnMeta {
-  label: string;
-  role: ModelSourceColumn['suggested_role'];
-  aggregation?: string | null;
-  format?: string | null;
+function governedSource(input: GovernedSourceInput): SourceDefinition {
+  return {
+    source_id: input.source_id,
+    name: input.name,
+    description: input.description,
+    grain: input.grain,
+    relationships: input.relationships,
+    relation: { kind: 'table', table: input.table },
+    grain_keys: [input.grain_key],
+    kind: 'governed',
+    publish_supported: true,
+  };
 }
 
-const SOURCE_DEFINITION: SourceDefinition = {
+const SOURCE_DEFINITION: SourceDefinition = governedSource({
   source_id: 'gold.fact_financials',
   table: 'gold.fact_financials',
   name: 'Budget vs actual transactions',
@@ -114,10 +159,10 @@ const SOURCE_DEFINITION: SourceDefinition = {
       relationship: 'many_to_one',
     },
   ],
-};
+});
 
 const REFERENCE_SOURCE_DEFINITIONS: SourceDefinition[] = [
-  {
+  governedSource({
     source_id: 'gold.dim_department',
     table: 'gold.dim_department',
     name: 'Departments',
@@ -125,8 +170,8 @@ const REFERENCE_SOURCE_DEFINITIONS: SourceDefinition[] = [
     grain: 'One row per department',
     grain_key: 'department_code',
     relationships: [],
-  },
-  {
+  }),
+  governedSource({
     source_id: 'gold.dim_category',
     table: 'gold.dim_category',
     name: 'Spend categories',
@@ -134,8 +179,8 @@ const REFERENCE_SOURCE_DEFINITIONS: SourceDefinition[] = [
     grain: 'One row per category',
     grain_key: 'category_code',
     relationships: [],
-  },
-  {
+  }),
+  governedSource({
     source_id: 'gold.dim_region',
     table: 'gold.dim_region',
     name: 'Regions',
@@ -143,8 +188,8 @@ const REFERENCE_SOURCE_DEFINITIONS: SourceDefinition[] = [
     grain: 'One row per region',
     grain_key: 'region_code',
     relationships: [],
-  },
-  {
+  }),
+  governedSource({
     source_id: 'gold.dim_date',
     table: 'gold.dim_date',
     name: 'Fiscal dates',
@@ -152,7 +197,7 @@ const REFERENCE_SOURCE_DEFINITIONS: SourceDefinition[] = [
     grain: 'One row per date',
     grain_key: 'date_key',
     relationships: [],
-  },
+  }),
 ];
 
 const SOURCE_DEFINITIONS: SourceDefinition[] = [SOURCE_DEFINITION, ...REFERENCE_SOURCE_DEFINITIONS];
@@ -184,6 +229,16 @@ function quoteIdentifier(value: string): string {
 
 function quoteQualified(source: string): string {
   return source.split('.').map(quoteIdentifier).join('.');
+}
+
+function sqlString(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+function relationSql(relation: SourceRelation): string {
+  return relation.kind === 'table'
+    ? quoteQualified(relation.table)
+    : `read_parquet(${sqlString(relation.path)})`;
 }
 
 function displayValue(value: unknown): string | null {
@@ -245,7 +300,10 @@ export class AnalyticsHandle {
   private connection: DuckDBConnection | null = null;
   private catalog: { at: number; value: ModelSource[] } | null = null;
 
-  constructor(private readonly databasePath: string) {}
+  constructor(
+    private readonly databasePath: string,
+    private readonly sourceResolver: SourceResolver | null = null
+  ) {}
 
   private async getConnection(): Promise<DuckDBConnection> {
     if (!existsSync(this.databasePath)) {
@@ -265,12 +323,13 @@ export class AnalyticsHandle {
     }
   }
 
-  async listSources(): Promise<ModelSource[]> {
+  async listGovernedSources(): Promise<ModelSource[]> {
     if (this.catalog && Date.now() - this.catalog.at < CACHE_MS) return this.catalog.value;
     const connection = await this.getConnection();
     const sources: ModelSource[] = [];
     for (const definition of SOURCE_DEFINITIONS) {
-      const [schema, table] = definition.table.split('.');
+      if (definition.relation.kind !== 'table') continue;
+      const [schema, table] = definition.relation.table.split('.');
       if (!schema || !table) continue;
       const exists = await connection.runAndReadAll(
         `SELECT 1 AS present FROM information_schema.tables
@@ -278,33 +337,41 @@ export class AnalyticsHandle {
         [schema, table]
       );
       if (exists.getRowObjects().length === 0) continue;
-      sources.push(await this.buildSource(connection, definition));
+      sources.push(await this.profileSource(definition));
     }
     this.catalog = { at: Date.now(), value: sources };
     return sources;
   }
 
-  async getSource(sourceId?: string): Promise<ModelSource> {
-    const sources = await this.listSources();
+  private async resolveDefinition(
+    sourceId: string,
+    user: AuthUser | null
+  ): Promise<SourceDefinition> {
+    const governed = SOURCE_DEFINITIONS.find((candidate) => candidate.source_id === sourceId);
+    if (governed) return governed;
+    const external = this.sourceResolver ? await this.sourceResolver(sourceId, user) : null;
+    if (external) return external;
+    throw unprocessable(`Source ${sourceId} is not available for preview`);
+  }
+
+  async getSource(sourceId?: string, user: AuthUser | null = null): Promise<ModelSource> {
     const id = sourceId ?? SOURCE_DEFINITION.source_id;
-    const source = sources.find((candidate) => candidate.source_id === id);
-    if (!source) throw unprocessable(`Source ${id} is not available for preview`);
-    return source;
+    const definition = await this.resolveDefinition(id, user);
+    return this.profileSource(definition);
   }
 
-  async getSources(sourceIds: string[]): Promise<ModelSource[]> {
+  async getSources(sourceIds: string[], user: AuthUser | null = null): Promise<ModelSource[]> {
     const unique = [...new Set(sourceIds)];
-    return Promise.all(unique.map((sourceId) => this.getSource(sourceId)));
+    return Promise.all(unique.map((sourceId) => this.getSource(sourceId, user)));
   }
 
-  private async buildSource(
-    connection: DuckDBConnection,
-    definition: SourceDefinition
-  ): Promise<ModelSource> {
-    const described = await connection.runAndReadAll(`DESCRIBE SELECT * FROM ${definition.table}`);
+  async profileSource(definition: SourceDefinition): Promise<ModelSource> {
+    const connection = await this.getConnection();
+    const relation = relationSql(definition.relation);
+    const described = await connection.runAndReadAll(`DESCRIBE SELECT * FROM ${relation}`);
     const rows = described.getRowObjects();
     const rowCount = toNumber(
-      (await connection.runAndReadAll(`SELECT count(*) AS n FROM ${definition.table}`)).getRowObjects()[0]?.n
+      (await connection.runAndReadAll(`SELECT count(*) AS n FROM ${relation}`)).getRowObjects()[0]?.n
     );
 
     const columns: ModelSourceColumn[] = [];
@@ -314,10 +381,10 @@ export class AnalyticsHandle {
       const stats = await connection.runAndReadAll(
         `SELECT count(*) AS total, count(DISTINCT ${quoteIdentifier(name)}) AS distinct_count,
                 count(*) - count(${quoteIdentifier(name)}) AS null_count
-         FROM ${definition.table}`
+         FROM ${relation}`
       );
       const sample = await connection.runAndReadAll(
-        `SELECT ${quoteIdentifier(name)} AS value FROM ${definition.table}
+        `SELECT ${quoteIdentifier(name)} AS value FROM ${relation}
          WHERE ${quoteIdentifier(name)} IS NOT NULL LIMIT 5`
       );
       const statRow = stats.getRowObjects()[0] ?? {};
@@ -339,24 +406,40 @@ export class AnalyticsHandle {
       });
     }
 
-    const grainColumn = columns.find((column) => column.name === definition.grain_key);
+    const grainKeys = definition.grain_keys.filter((key) =>
+      columns.some((column) => column.name === key)
+    );
+    let grainDistinctCount = 0;
+    if (grainKeys.length > 0) {
+      const keySql = grainKeys.map(quoteIdentifier).join(', ');
+      const distinctReader = await connection.runAndReadAll(
+        `SELECT count(*) AS n FROM (SELECT DISTINCT ${keySql} FROM ${relation})`
+      );
+      grainDistinctCount = toNumber(distinctReader.getRowObjects()[0]?.n);
+    }
     return {
-      ...definition,
-      grain_unique: Boolean(grainColumn && grainColumn.distinct_count === rowCount),
+      source_id: definition.source_id,
+      name: definition.name,
+      description: definition.description,
+      grain: definition.grain,
+      grain_keys: grainKeys,
+      grain_unique: grainKeys.length > 0 && grainDistinctCount === rowCount,
+      grain_distinct_count: grainDistinctCount,
       row_count: rowCount,
       refreshed_at: new Date().toISOString(),
       columns,
       relationships: definition.relationships,
+      kind: definition.kind,
+      publish_supported: definition.publish_supported,
     };
   }
 
   async preview(user: AuthUser, body: ModelPreviewRequest): Promise<ModelPreview> {
-    const factSource = await this.getSource();
     const definition = body.definition;
-    const sourceId = definition.source?.source_id ?? factSource.source_id;
-    if (sourceId !== factSource.source_id) {
-      throw unprocessable(`Source ${sourceId} is not available for preview`);
-    }
+    const sourceId = definition.source?.source_id ?? SOURCE_DEFINITION.source_id;
+    const factDefinition = await this.resolveDefinition(sourceId, user);
+    const factSource = await this.profileSource(factDefinition);
+    const factRelation = relationSql(factDefinition.relation);
     const factDataset = datasetNameFromSource(sourceId);
 
     const referenceDatasets = new Map<
@@ -383,10 +466,13 @@ export class AnalyticsHandle {
     }
 
     const datasetSources = new Map<string, ModelSource>([[factDataset, factSource]]);
+    const datasetRelations = new Map<string, string>([[factDataset, factRelation]]);
     const datasetAliases = new Map<string, string>([[factDataset, 'f']]);
     let aliasIndex = 0;
     for (const [name, reference] of referenceDatasets) {
-      datasetSources.set(name, await this.getSource(reference.source));
+      const referenceDefinition = await this.resolveDefinition(reference.source, user);
+      datasetSources.set(name, await this.profileSource(referenceDefinition));
+      datasetRelations.set(name, relationSql(referenceDefinition.relation));
       datasetAliases.set(name, `j${aliasIndex++}`);
     }
 
@@ -475,7 +561,7 @@ export class AnalyticsHandle {
         (pair) => `f.${quoteIdentifier(pair.source)} = ${targetAlias}.${quoteIdentifier(pair.target)}`
       );
       joinClauses.push(
-        `LEFT JOIN ${quoteQualified(reference.source)} AS ${targetAlias} ON ${conditions.join(' AND ')}`
+        `LEFT JOIN ${datasetRelations.get(targetDataset)!} AS ${targetAlias} ON ${conditions.join(' AND ')}`
       );
       joinedDatasets.add(targetDataset);
     }
@@ -563,7 +649,7 @@ export class AnalyticsHandle {
       const value = field as Record<string, unknown>;
       return `${aggregateSql(value, 'f')} AS ${quoteIdentifier(String(value.code))}`;
     });
-    const from = `${quoteQualified(factSource.source_id)} AS f${
+    const from = `${factRelation} AS f${
       joinClauses.length > 0 ? ` ${joinClauses.join(' ')}` : ''
     }`;
     const groupBy = dimensions.length
@@ -654,6 +740,9 @@ function aggregateSql(field: Record<string, unknown>, alias = ''): string {
   return `${aggregation === 'count_distinct' ? 'count(DISTINCT ' : `${aggregation}(`}${operand})`;
 }
 
-export function createAnalytics(databasePath: string): AnalyticsHandle {
-  return new AnalyticsHandle(databasePath);
+export function createAnalytics(
+  databasePath: string,
+  sourceResolver: SourceResolver | null = null
+): AnalyticsHandle {
+  return new AnalyticsHandle(databasePath, sourceResolver);
 }

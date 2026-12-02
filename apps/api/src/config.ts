@@ -6,6 +6,7 @@ export interface AppConfig {
   port: number;
   dbPath: string;
   analyticsDbPath: string;
+  modelSourcesDir: string;
   jwtSecret: string;
   jwtIssuer: string | null;
   serviceToken: string | null;
@@ -96,6 +97,12 @@ export function resolveAnalyticsPath(override?: string): string {
   return path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath);
 }
 
+export function resolveModelSourcesDir(override?: string): string {
+  const repoRoot = findRepoRoot();
+  const rawPath = override ?? process.env.CPM_MODEL_SOURCES_DIR ?? 'data/model-sources';
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(repoRoot, rawPath);
+}
+
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const jwtSecret = overrides.jwtSecret ?? process.env.CPM_API_JWT_SECRET;
   if (!jwtSecret) {
@@ -104,6 +111,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
 
   const dbPath = resolveDbPath(overrides.dbPath);
   const analyticsDbPath = resolveAnalyticsPath(overrides.analyticsDbPath);
+  const modelSourcesDir = resolveModelSourcesDir(overrides.modelSourcesDir);
   const cubeSchemaDir = resolveCubeSchemaDir(overrides.cubeSchemaDir);
   const cubePromotedManifestPath = resolvePromotedManifestPath(overrides.cubePromotedManifestPath);
 
@@ -128,6 +136,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     port: overrides.port ?? envInt('CPM_API_PORT', 8080),
     dbPath,
     analyticsDbPath,
+    modelSourcesDir,
     jwtSecret,
     jwtIssuer: overrides.jwtIssuer !== undefined ? overrides.jwtIssuer : (process.env.CPM_API_JWT_ISSUER ?? null),
     serviceToken: overrides.serviceToken ?? process.env.CPM_API_SERVICE_TOKEN ?? null,

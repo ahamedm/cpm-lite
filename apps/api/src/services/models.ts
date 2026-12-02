@@ -535,6 +535,40 @@ export async function validateModelVersion(
   return report;
 }
 
+async function assertPublishableSources(
+  db: Kysely<Database>,
+  version: Awaited<ReturnType<typeof getModelVersionWithModel>>['version'],
+  model: Awaited<ReturnType<typeof getModelVersionWithModel>>['model']
+): Promise<void> {
+  const semantic =
+    (await loadSemanticModel(db, version.model_version_id)) ??
+    semanticModelFromDefinition(
+      safeJson<ModelDefinition>(version.definition, {
+        schema_version: '1.0',
+        dimensions: [],
+        measures: [],
+      }),
+      {
+        code: model.code,
+        name: model.name,
+        description: model.description,
+        departmentCode: model.department_code,
+      }
+    );
+  const sourceIds = [...new Set(semantic.datasets.map((dataset) => dataset.source))];
+  if (sourceIds.length === 0) return;
+  const registered = await db
+    .selectFrom('model_source')
+    .select('source_id')
+    .where('source_id', 'in', sourceIds)
+    .execute();
+  if (registered.length > 0) {
+    throw unprocessable(
+      'CSV-backed model sources can be authored and previewed, but publishing to Cube is not enabled in this slice. Publish a model over a governed Gold source.'
+    );
+  }
+}
+
 export async function publishModelVersion(
   db: Kysely<Database>,
   user: AuthUser,
@@ -554,6 +588,7 @@ export async function publishModelVersion(
   if (version.status !== 'validated') {
     throw unprocessable('Model version must be validated before publishing');
   }
+  await assertPublishableSources(db, version, model);
 
   const now = new Date();
   const result = await db.transaction().execute(async (trx) => {
@@ -649,6 +684,7 @@ export async function refreshModelVersionCube(
   if (version.status !== 'published') {
     throw conflict('version_not_published', 'Only a published model version can be refreshed in Cube');
   }
+  await assertPublishableSources(db, version, model);
 
   const queued = await db
     .selectFrom('outbox_event')

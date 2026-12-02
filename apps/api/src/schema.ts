@@ -36,6 +36,20 @@ export interface ModelTable {
   row_version: Generated<number>;
 }
 
+export interface ModelSourceTable {
+  source_id: string;
+  name: string;
+  description: string | null;
+  /** JSON array of key column names; e.g. ["leg_id","travel_class"]. */
+  grain_keys: string | null;
+  parquet_path: string;
+  row_count: number;
+  owner_department_code: string;
+  created_by: string;
+  created_at: Generated<Timestamp>;
+  refreshed_at: Generated<Timestamp>;
+}
+
 export interface ModelVersionTable {
   model_version_id: string;
   model_id: string;
@@ -337,6 +351,7 @@ export interface Database {
   department: DepartmentTable;
   cost_centre: CostCentreTable;
   model: ModelTable;
+  model_source: ModelSourceTable;
   model_version: ModelVersionTable;
   semantic_dataset: SemanticDatasetTable;
   semantic_field: SemanticFieldTable;

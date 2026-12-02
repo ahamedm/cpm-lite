@@ -6,7 +6,7 @@ CONTRACTS_DIR := packages/contracts
 NPM ?= npm
 NODE ?= node
 
-.PHONY: setup data cube verify test-cube lint-api migrate-api seed-api promote-cube-schema api worker build-api typecheck-api verify-api web build-web typecheck-web audit test clean
+.PHONY: setup data cube verify test-cube lint-api migrate-api seed-api promote-cube-schema backfill-semantic reprofile-grains api worker build-api typecheck-api verify-api web build-web typecheck-web audit test clean
 
 setup:
 	$(NPM) --prefix $(CUBE_DIR) install
@@ -42,6 +42,9 @@ promote-cube-schema:
 backfill-semantic:
 	$(NPM) --prefix $(API_DIR) run backfill-semantic
 
+reprofile-grains:
+	$(NPM) --prefix $(API_DIR) run reprofile-grains
+
 api:
 	$(NPM) --prefix $(API_DIR) run dev
 
@@ -73,4 +76,4 @@ test: verify test-cube lint-api typecheck-api verify-api build-web
 
 clean:
 	rm -f data/cpm_lite.duckdb data/cpm_lite.duckdb.wal data/cpm_lite_preview.duckdb data/cpm_lite_preview.duckdb.wal data/cpm_lite_oltp.duckdb data/cpm_lite_oltp.duckdb.wal
-	rm -rf data/staging data/.duckdb-extensions cube/.cubestore apps/web/dist
+	rm -rf data/staging data/.duckdb-extensions data/model-sources cube/.cubestore apps/web/dist

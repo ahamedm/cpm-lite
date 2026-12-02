@@ -4,10 +4,12 @@ Status: agreed direction; implemented in `apps/web` as `/models/new`.
 Recorded: 2026-11-01.
 
 **Implementation:** source → grain → fields → access → review; live authorized
-preview; create draft and validate. Preview reads the read-only snapshot
-`data/cpm_lite_preview.duckdb` created by `make data`, because Cube owns the
-primary analytical file. See ADR 0003. Join authoring, templates and a code
-editor remain deferred.
+preview; create draft and validate. The source list includes governed Gold
+tables and reusable CSV uploads. Preview reads the read-only snapshot
+`data/cpm_lite_preview.duckdb` created by `make data`, or the Parquet file
+materialised from an uploaded CSV, because Cube owns the primary analytical
+file. See ADR 0003 and ADR 0012. Join authoring, templates and a code editor
+remain deferred.
 
 ## Framing
 
@@ -36,7 +38,7 @@ answer four questions confidently:
 
 | Entry | Audience | Behaviour |
 |---|---|---|
-| **Start from data** | Default | Pick a governed source, profile it, generate a draft model |
+| **Start from data** | Default | Pick a governed source or upload a sample CSV, profile it, generate a draft model |
 | **Start from a template** | FP&A | Budget vs Actual, Department Spend, Headcount, Vendor Spend |
 | **Start from code** | Data engineer | YAML/Cube editor with validation, diff and preview |
 
@@ -54,10 +56,14 @@ Use a persistent recipe rather than a locked wizard:
    - Show owner, freshness, row count and sensitivity.
    - Selecting a source loads real column profiles: type, nulls, distinct count,
      sample values and suggested role.
+   - Upload a sample CSV; the first row becomes the column names. The upload is
+     registered as a reusable source scoped to the caller's department and can
+     be selected for later models. CSV sources are preview-only in this slice.
 
 2. **Grain**
    - Ask “What does one row represent?” in plain language.
-   - Show the source grain and a duplicate-key check.
+   - Show the composite key and a duplicate-key check for the full combination.
+   - Confirming the grain writes it into the model definition's `grain` array.
    - Prevent fan-out before any measure is created.
 
 3. **Fields**
@@ -140,11 +146,17 @@ API; it is not a hardcoded sample.
 ## Implemented in this slice
 
 - Governed source catalog with real profiling.
+- Reusable CSV uploads with header-derived names, inferred types, department
+  scoping and a preview-only lifecycle.
 - Source → grain → fields → references → access → review.
+- Composite grain keys: the profile reports the full key combination, its
+  distinct count and uniqueness. CSV uploads infer a minimal key and reject
+  coincidentally unique measures.
 - One-hop, many-to-one reference dataset authoring with exposed reference fields.
 - Live, authorized preview with totals, including joined reference dimensions.
 - Create draft and validate; publish from the existing model detail.
-- Model detail shows the reference datasets and joins for the version.
+- Model detail shows the reference datasets and joins for the version, and a CSV
+  source disables publishing with an explanation.
 - No A2 cross-version reference pins, templates, AI suggestions or code editor yet.
 
 ## Preview data path
@@ -153,6 +165,11 @@ API; it is not a hardcoded sample.
 `data/cpm_lite_preview.duckdb`, for Model Studio preview. The API opens the copy
 with `access_mode: READ_ONLY`. The preview is a snapshot: it is as fresh as the
 last `make data`. This avoids DuckDB's single-writer lock conflict with Cube.
+
+Uploaded CSV sources are parsed with DuckDB and written to
+`data/model-sources/<uuid>.parquet`; the registry row lives in the OLTP database.
+Preview reads the Parquet file directly. The Parquet directory is gitignored and
+removed by `make clean`.
 
 Only allowlisted source columns and aggregations are accepted. Department scope
 is applied server-side; stewards may preview another department. The API rejects

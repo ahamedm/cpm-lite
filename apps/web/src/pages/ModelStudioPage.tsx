@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
@@ -13,9 +13,10 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { useAuth } from '../auth';
-import { createModel, validateModelVersion } from '../api';
+import { createModel, uploadModelSource, validateModelVersion } from '../api';
 import { useDepartments, useMe, useModelPreview, useModelSources } from '../queries';
 import { dateTime, compactMoney, money, percent, titleCase } from '../format';
 import type { ModelDefinition, ModelPreview, ModelSource, ModelSourceColumn } from '../types';
@@ -93,18 +94,30 @@ function useDebouncedValue<T>(value: T, delay = 280): T {
 }
 
 function initialFields(source: ModelSource): Record<string, FieldState> {
-  return Object.fromEntries(
-    source.columns.map((column) => [
-      column.name,
-      {
-        enabled: DEFAULT_FIELDS.has(column.name),
-        label: column.label,
-        role: column.suggested_role === 'measure' ? 'measure' : 'dimension',
-        aggregation: column.suggested_aggregation ?? 'sum',
-        format: column.format ?? 'number',
-      } satisfies FieldState,
-    ])
-  );
+  const fields: Record<string, FieldState> = {};
+  let csvDimensions = 0;
+  for (const column of source.columns) {
+    const isGrainKey = source.grain_keys.includes(column.name);
+    let enabled = DEFAULT_FIELDS.has(column.name) || isGrainKey;
+    if (source.kind === 'csv') {
+      enabled =
+        isGrainKey ||
+        column.name === 'department_code' ||
+        column.suggested_role === 'measure' ||
+        column.suggested_role === 'time' ||
+        (column.suggested_role === 'dimension' && csvDimensions++ < 3);
+    }
+    fields[column.name] = {
+      enabled,
+      label: column.label,
+      // A grain key is a key, never a measure. Keeping it as a dimension is
+      // what lets ModelDefinition.grain reference a real field.
+      role: isGrainKey ? 'dimension' : column.suggested_role === 'measure' ? 'measure' : 'dimension',
+      aggregation: column.suggested_aggregation ?? 'sum',
+      format: column.format ?? 'number',
+    };
+  }
+  return fields;
 }
 
 /** Must match the server's dataset naming so preview and Cube resolves agree. */
@@ -201,6 +214,7 @@ function buildDefinition(
     schema_version: datasets ? '1.1' : '1.0',
     source: { source_id: source.source_id },
     access: { row_level_field: accessField },
+    ...(source.grain_keys.length > 0 ? { grain: source.grain_keys } : {}),
     ...(datasets ? { datasets } : {}),
     ...(joins ? { joins } : {}),
     dimensions,
@@ -235,6 +249,10 @@ function fieldId(name: string): string {
   return `studio-field-${name}`;
 }
 
+function grainLabel(source: ModelSource): string {
+  return source.grain_keys.length > 0 ? source.grain_keys.join(' + ') : '—';
+}
+
 export function ModelStudioPage() {
   const { token } = useAuth();
   const navigate = useNavigate();
@@ -243,7 +261,8 @@ export function ModelStudioPage() {
   const sourcesQuery = useModelSources(token);
   const meQuery = useMe(token);
   const allSources = sourcesQuery.data?.data.data ?? [];
-  const source = allSources[0] ?? null;
+  const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
+  const source = allSources.find((candidate) => candidate.source_id === selectedSourceId) ?? allSources[0] ?? null;
   const referenceSources = allSources.filter(
     (candidate) => candidate.source_id !== source?.source_id
   );
@@ -266,6 +285,33 @@ export function ModelStudioPage() {
   const [description, setDescription] = useState('');
   const [visibility, setVisibility] = useState<'department' | 'global'>('department');
   const initializedSource = useRef<string | null>(null);
+  const uploadInput = useRef<HTMLInputElement | null>(null);
+
+  const uploadCsv = useMutation({
+    mutationFn: async (file: File) => {
+      const csv = await file.text();
+      return uploadModelSource(token!, {
+        csv,
+        filename: file.name,
+        name: file.name.replace(/\.csv$/i, '').replace(/[_-]+/g, ' ').trim() || 'Sample CSV',
+      });
+    },
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ['model-sources'] });
+      setSelectedSourceId(result.data.source_id);
+      push({
+        tone: 'success',
+        title: 'CSV source added',
+        detail: `${result.data.name} is ready to model and preview. CSV sources cannot be published in this slice.`,
+      });
+    },
+  });
+
+  function chooseCsv(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (file) uploadCsv.mutate(file);
+  }
 
   useEffect(() => {
     if (!source || initializedSource.current === source.source_id) return;
@@ -479,7 +525,7 @@ export function ModelStudioPage() {
       <PageHeader
         back={{ to: '/models', label: 'Models' }}
         title="New model"
-        subtitle="Start from a governed source, confirm its grain, then choose the fields people can query."
+        subtitle="Start from a governed source or a sample CSV, confirm its grain, then choose the fields people can query."
       />
 
       <ProblemBanner error={sourcesQuery.error} onRetry={() => sourcesQuery.refetch()} />
@@ -488,8 +534,8 @@ export function ModelStudioPage() {
       {!source ? (
         <EmptyState
           icon={Database}
-          title="No governed source available"
-          description="Build the analytical snapshot with `make data`, then reload this page."
+          title="No source available"
+          description="Build the analytical snapshot with `make data`, or upload a sample CSV to start a model."
         />
       ) : (
         <div className={`studio ${step === 'source' || step === 'grain' ? 'studio--wide' : ''}`}>
@@ -539,7 +585,71 @@ export function ModelStudioPage() {
 
           <section className="studio__canvas" aria-label="Model editor">
             {step === 'source' ? (
-              <Panel title="Governed source" description="Choose the source this model should expose.">
+              <Panel title="Source" description="Choose a governed source or upload a sample CSV.">
+                <div className="studio-source-list" role="radiogroup" aria-label="Model source">
+                  {allSources.map((candidate) => {
+                    const selected = candidate.source_id === source.source_id;
+                    return (
+                      <label
+                        key={candidate.source_id}
+                        className={`studio-source-option ${selected ? 'studio-source-option--active' : ''}`}
+                      >
+                        <input
+                          type="radio"
+                          name="studio-source"
+                          value={candidate.source_id}
+                          checked={selected}
+                          onChange={() => setSelectedSourceId(candidate.source_id)}
+                        />
+                        <span className="studio-source-option__body">
+                          <span className="studio-source-option__title">
+                            <strong>{candidate.name}</strong>
+                            <StatusPill
+                              value={candidate.kind === 'csv' ? 'preview_only' : 'governed'}
+                              label={candidate.kind === 'csv' ? 'CSV · preview only' : 'Governed'}
+                              tone={candidate.kind === 'csv' ? 'warning' : 'neutral'}
+                            />
+                          </span>
+                          <small>
+                            <span className="mono">{candidate.source_id}</span> ·{' '}
+                            {candidate.row_count.toLocaleString()} rows · {candidate.columns.length} columns
+                          </small>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <div className="studio-upload">
+                  <div>
+                    <h3>Upload a sample CSV</h3>
+                    <p>
+                      The first row becomes the column names. Rows are scoped to your department and the source stays
+                      reusable for later models; CSV sources are preview-only in this slice.
+                    </p>
+                  </div>
+                  <div className="studio-upload__actions">
+                    <input
+                      ref={uploadInput}
+                      className="visually-hidden"
+                      type="file"
+                      accept=".csv,text/csv"
+                      aria-label="Choose a CSV file"
+                      onChange={chooseCsv}
+                    />
+                    <Button
+                      variant="secondary"
+                      icon={Upload}
+                      loading={uploadCsv.isPending}
+                      onClick={() => uploadInput.current?.click()}
+                    >
+                      Choose CSV
+                    </Button>
+                    <span className="field__hint">Up to 5 MB</span>
+                  </div>
+                </div>
+                {uploadCsv.error ? <ProblemBanner error={uploadCsv.error} compact /> : null}
+
                 <div className="studio-source">
                   <div className="studio-source__main">
                     <span className="studio-source__icon"><Database size={16} aria-hidden /></span>
@@ -561,13 +671,23 @@ export function ModelStudioPage() {
                     </div>
                     <div className="studio-check-line">
                       <CheckCircle2 size={14} />
-                      <span>Grain key <span className="mono">{source.grain_key}</span> is {source.grain_unique ? 'unique' : 'not unique'}</span>
+                      <span>Grain key <span className="mono">{grainLabel(source)}</span> is {source.grain_unique ? 'unique' : 'not unique'}</span>
                     </div>
                   </div>
+                  {!source.publish_supported ? (
+                    <p className="studio-note">
+                      This source can be modelled and previewed. Publishing to Cube and scenario runs need a governed
+                      Gold source; the draft will keep this definition.
+                    </p>
+                  ) : null}
                 </div>
                 <div className="studio-table-heading">
                   <h3>Column profile</h3>
-                  <p>Profiles are read from the governed snapshot; they are not sample fixtures.</p>
+                  <p>
+                    {source.kind === 'csv'
+                      ? 'Profiles are read from the uploaded Parquet file; they are not sample fixtures.'
+                      : 'Profiles are read from the governed snapshot; they are not sample fixtures.'}
+                  </p>
                 </div>
                 <div className="table-wrap">
                   <table className="data-table data-table--compact studio-column-table">
@@ -608,9 +728,9 @@ export function ModelStudioPage() {
                 <div className="studio-grain">
                   <p className="studio-statement">{source.grain}</p>
                   <div className="facts facts--grid">
-                    <div><dt>Grain key</dt><dd className="mono">{source.grain_key}</dd></div>
+                    <div><dt>Grain key{source.grain_keys.length === 1 ? '' : 's'}</dt><dd className="mono">{grainLabel(source)}</dd></div>
                     <div><dt>Rows</dt><dd className="mono">{source.row_count.toLocaleString()}</dd></div>
-                    <div><dt>Distinct keys</dt><dd className="mono">{source.columns.find((column) => column.name === source.grain_key)?.distinct_count.toLocaleString() ?? '—'}</dd></div>
+                    <div><dt>Distinct keys</dt><dd className="mono">{source.grain_distinct_count.toLocaleString()}</dd></div>
                     <div><dt>Duplicate keys</dt><dd className="mono">{source.grain_unique ? '0' : 'Present'}</dd></div>
                   </div>
                 </div>
@@ -622,7 +742,7 @@ export function ModelStudioPage() {
                   />
                   <span>
                     <strong>I confirm this is the grain.</strong>
-                    <small>Aggregating a different grain can double-count amounts. The loader already removes exact duplicate source rows.</small>
+                    <small>Aggregating a different grain can double-count amounts. The profile checks key uniqueness.</small>
                   </span>
                 </label>
                 {!source.grain_unique ? (
@@ -759,7 +879,7 @@ export function ModelStudioPage() {
             {step === 'references' ? (
               <Panel
                 title="Reference data"
-                description="Add one governed lookup. The join is many-to-one and the reference key must be unique."
+                description="Add one lookup source. The join is many-to-one and the reference key must be unique."
               >
                 {referenceSources.length === 0 ? (
                   <EmptyState
@@ -772,7 +892,7 @@ export function ModelStudioPage() {
                     <Field
                       label="Reference source"
                       htmlFor="studio-reference-source"
-                      hint="Optional. A governed dimension or lookup table."
+                      hint="Optional. A governed or uploaded lookup source."
                     >
                       <Select
                         id="studio-reference-source"
@@ -1057,7 +1177,8 @@ export function ModelStudioPage() {
                 <Panel title="Definition" description="The immutable version created with this draft.">
                   <div className="facts facts--grid">
                     <div><dt>Source</dt><dd className="mono">{source.source_id}</dd></div>
-                    <div><dt>Grain</dt><dd>{source.grain}</dd></div>
+                    <div><dt>Grain</dt><dd className="mono">{grainLabel(source)}</dd></div>
+                    <div><dt>Grain rule</dt><dd>{source.grain}</dd></div>
                     <div><dt>Dimensions</dt><dd>{dimensions.length}</dd></div>
                     <div><dt>Measures</dt><dd>{measures.length}</dd></div>
                     <div><dt>Reference fields</dt><dd>{referenceDimensions.length}</dd></div>
@@ -1080,7 +1201,7 @@ export function ModelStudioPage() {
                 </Panel>
                 <Panel title="Checks" description="Create a draft only when every check is clear.">
                   <ul className="studio-checks">
-                    <CheckLine ok={Boolean(source)} label="Governed source loaded" />
+                    <CheckLine ok={Boolean(source)} label="Source loaded" />
                     <CheckLine ok={grainConfirmed} label="Grain confirmed" />
                     <CheckLine ok={factDimensions.length > 0} label="At least one principal dimension" />
                     <CheckLine ok={measures.length > 0} label="At least one measure" />
@@ -1089,6 +1210,12 @@ export function ModelStudioPage() {
                     <CheckLine ok={Boolean(previewData)} label="Authorized preview returned rows" />
                   </ul>
                   {previewError ? <ProblemBanner error={previewError} compact /> : null}
+                  {!source.publish_supported ? (
+                    <p className="studio-note">
+                      CSV sources are preview-only in this slice. The draft can be validated, but publishing to Cube is
+                      blocked until the model reads a governed Gold source.
+                    </p>
+                  ) : null}
                 </Panel>
               </>
             ) : null}
@@ -1235,7 +1362,7 @@ function PreviewPanel({
                 </table>
               </div>
               {preview.truncated ? <p className="studio-note">Showing the first {preview.rows.length} groups.</p> : null}
-              <p className="studio-preview__foot">Read-only query against the governed snapshot. Department scope is applied server-side.</p>
+              <p className="studio-preview__foot">Read-only query against the {source.kind === 'csv' ? 'uploaded CSV' : 'governed snapshot'}. Department scope is applied server-side.</p>
             </>
           ) : null}
         </>

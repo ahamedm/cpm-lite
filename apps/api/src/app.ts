@@ -8,6 +8,7 @@ import { correlationId as getCorrelationId } from './http.js';
 import { findRepoRoot, loadConfig, type AppConfig } from './config.js';
 import { createDatabase } from './db.js';
 import { createAnalytics } from './analytics.js';
+import { resolveRegisteredSource } from './services/model-sources.js';
 import { registerHealthRoutes } from './routes/health.js';
 import { registerModelRoutes } from './routes/models.js';
 import { registerModelingRoutes } from './routes/modeling.js';
@@ -44,7 +45,9 @@ export async function buildApp(overrides: Partial<AppConfig> = {}): Promise<Buil
 
   const config = loadConfig(overrides);
   const handle = await createDatabase(config.dbPath);
-  const analytics = createAnalytics(config.analyticsDbPath);
+  const analytics = createAnalytics(config.analyticsDbPath, (sourceId, user) =>
+    resolveRegisteredSource(handle.db, sourceId, user)
+  );
   const specPath = path.join(findRepoRoot(), 'packages', 'contracts', 'openapi', 'thin-orchestrator.v1.yaml');
   if (!existsSync(specPath)) {
     throw new Error(`OpenAPI contract not found at ${specPath}`);

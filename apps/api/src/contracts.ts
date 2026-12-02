@@ -24,6 +24,17 @@ export interface ModelPreviewRequest {
   preview_department_code?: string | null;
 }
 
+export interface ModelSourceUploadRequest {
+  csv: string;
+  name?: string;
+  filename?: string;
+  description?: string | null;
+  /** Composite grain key; the first row header names must match. */
+  grain_keys?: string[];
+  /** @deprecated Use grain_keys. */
+  grain_key?: string;
+}
+
 export interface ModelCreateRequest {
   code?: string;
   name: string;

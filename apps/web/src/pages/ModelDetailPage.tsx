@@ -67,6 +67,13 @@ export function ModelDetailPage() {
   if (modelQuery.isPending) return <SkeletonTable rows={8} columns={4} />;
   if (modelQuery.error) return <ProblemBanner error={modelQuery.error} onRetry={() => modelQuery.refetch()} />;
   const model = modelQuery.data!.data;
+  const definition = versionQuery.data?.data.definition;
+  const hasCsvSource = Boolean(
+    definition &&
+      [definition.source?.source_id, ...(definition.datasets ?? []).map((dataset) => dataset.source)].some(
+        (sourceId) => typeof sourceId === 'string' && sourceId.startsWith('csv.')
+      )
+  );
 
   return (
     <div className="stack">
@@ -90,7 +97,14 @@ export function ModelDetailPage() {
               </Button>
             ) : null}
             {versionQuery.data?.data.status === 'validated' ? (
-              <Button variant="primary" icon={Rocket} loading={publish.isPending} onClick={() => publish.mutate()}>
+              <Button
+                variant="primary"
+                icon={Rocket}
+                loading={publish.isPending}
+                disabled={hasCsvSource}
+                title={hasCsvSource ? 'CSV-backed models are preview-only in this slice.' : undefined}
+                onClick={() => publish.mutate()}
+              >
                 Publish
               </Button>
             ) : null}
@@ -104,6 +118,12 @@ export function ModelDetailPage() {
       />
 
       <ProblemBanner error={validate.error ?? publish.error ?? nextVersion.error} />
+      {hasCsvSource ? (
+        <p className="studio-note">
+          This model reads an uploaded CSV source. It can be validated and previewed, but publishing to Cube and
+          scenario runs are not enabled in this slice.
+        </p>
+      ) : null}
       {versionQuery.isPending ? <SkeletonTable rows={7} columns={4} /> : null}
       {versionQuery.error ? <ProblemBanner error={versionQuery.error} onRetry={() => versionQuery.refetch()} /> : null}
 
@@ -250,6 +270,7 @@ export function ModelDetailPage() {
               <dl className="facts">
                 <div><dt>Status</dt><dd><StatusPill value={versionQuery.data.data.status} /></dd></div>
                 <div><dt>Version</dt><dd className="mono">v{versionQuery.data.data.version_number}</dd></div>
+                <div><dt>Grain</dt><dd className="mono">{definition?.grain?.length ? definition.grain.join(' + ') : 'Not declared'}</dd></div>
                 <div><dt>Created</dt><dd>{dateTime(versionQuery.data.data.created_at)}</dd></div>
                 <div><dt>Published</dt><dd>{dateTime(versionQuery.data.data.published_at)}</dd></div>
                 <div><dt>Cube refresh</dt><dd><StatusPill value={versionQuery.data.data.cube_refresh.status} /></dd></div>

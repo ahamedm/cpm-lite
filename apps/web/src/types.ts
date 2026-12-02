@@ -201,12 +201,15 @@ export interface ModelSource {
   name: string;
   description: string;
   grain: string;
-  grain_key: string;
+  grain_keys: string[];
   grain_unique: boolean;
+  grain_distinct_count: number;
   row_count: number;
   refreshed_at: string;
   columns: ModelSourceColumn[];
   relationships: ModelSourceRelationship[];
+  kind: 'governed' | 'csv';
+  publish_supported: boolean;
 }
 
 export interface ModelPreviewColumn {

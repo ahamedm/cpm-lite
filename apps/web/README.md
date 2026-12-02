@@ -40,19 +40,29 @@ Design tokens and primitives live in `src/styles.css` and `src/components/ui.tsx
 
 `/models/new` is a full-page source-first authoring workspace, not a modal. It:
 
-1. loads governed sources and column profiles from `/api/v1/model-sources`;
-2. asks for grain confirmation with a real duplicate-key check;
-3. lets the user pick columns, rename fields, choose aggregation and format;
-4. optionally adds one governed reference dataset, joins it many-to-one to the
-   principal source, and exposes selected reference fields as dimensions;
-5. maps department scope and, for stewards, previews as another department;
-6. shows a live, read-only aggregate preview from `/api/v1/model-preview`;
-7. creates a draft model and validates it; publishing remains on the model page.
+1. loads governed sources and reusable CSV sources with real column profiles
+   from `/api/v1/model-sources`;
+2. uploads a sample CSV through `POST /api/v1/model-sources`; the first row is
+   the header and the source is scoped to the caller's department;
+3. asks for grain confirmation with a real composite duplicate-key check and
+   writes the confirmed keys into the model definition's `grain`;
+4. lets the user pick columns, rename fields, choose aggregation and format;
+5. optionally adds one reference dataset, joins it many-to-one to the principal
+   source, and exposes selected reference fields as dimensions;
+6. maps department scope and, for stewards, previews as another department;
+7. shows a live, read-only aggregate preview from `/api/v1/model-preview`;
+8. creates a draft model and validates it; publishing remains on the model page.
 
 The preview reads `data/cpm_lite_preview.duckdb`, built by `make data` as a
-read-only copy of the analytical snapshot. This avoids DuckDB's single-writer
-lock contention with Cube. The preview API only accepts allowlisted source
-columns and aggregations; arbitrary expressions are rejected.
+read-only copy of the analytical snapshot, or the Parquet file created for an
+uploaded CSV. This avoids DuckDB's single-writer lock contention with Cube. The
+preview API only accepts allowlisted source columns and aggregations; arbitrary
+expressions are rejected.
+
+CSV sources are reusable and department-scoped, but preview-only in this slice:
+the model page disables publishing and the API returns `422` until a publishing
+path exists. When the file has no `department_code`, the importer adds one with
+the uploader's department so the same access policy applies.
 
 Reference authoring is one hop and `many_to_one` only. The reference key must be
 unique; the API rejects duplicate keys before a job writes a result. The model

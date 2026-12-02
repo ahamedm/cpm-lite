@@ -153,7 +153,7 @@ Base path `/api/v1`. Full request/response schemas are in the OpenAPI file.
 |---|---|
 | Identity/reference | `GET /me`, `GET /departments`, `GET /cost-centres` |
 | Models | `GET/POST /models`, `GET/PATCH/DELETE /models/{id}`, `GET/POST /models/{id}/versions`, `GET/PATCH /model-versions/{id}`, `POST /model-versions/{id}/validate`, `POST /model-versions/{id}/publish` |
-| Model authoring | `GET /model-sources`, `POST /model-preview` |
+| Model authoring | `GET/POST /model-sources`, `POST /model-preview` |
 | Scenarios | `GET/POST /scenarios`, `GET/PATCH/DELETE /scenarios/{id}`, `GET/POST /scenarios/{id}/versions`, `GET/PATCH /scenario-versions/{id}`, `POST /scenario-versions/{id}/validate`, `POST /scenario-versions/{id}/algorithm/compile`, `GET /scenario-versions/{id}/results` |
 | Jobs | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/{id}/retry`, `GET/POST /scenario-versions/{id}/jobs` |
 | Rules (phase 2) | `GET/POST /rules`, `GET/PATCH /rules/{id}`, `GET/POST /rules/{id}/versions`, `GET/PATCH /rule-versions/{id}`, `POST /rule-versions/{id}/validate`, `POST /rule-versions/{id}/publish`, `POST /rule-versions/{id}/retire` |
@@ -239,12 +239,27 @@ Cube for the analytical DuckDB file. `make data` writes a read-only copy,
 the copy with `access_mode: READ_ONLY`.
 
 - `GET /api/v1/model-sources` returns the allowlisted `gold.fact_financials`
-  source with row count, grain-key uniqueness, column types, samples, distinct
-  counts and suggested roles.
+  source with row count, composite `grain_keys`, `grain_unique`,
+  `grain_distinct_count`, column types, samples, distinct counts and suggested
+  roles. It also returns reusable CSV sources registered by the caller's
+  department (`kind: csv`, `publish_supported: false`).
+- `POST /api/v1/model-sources` accepts raw CSV text; the first row supplies the
+  column names. DuckDB infers names and types, floating columns are cast to
+  fixed-point DECIMAL, and rows are written to
+  `data/model-sources/<uuid>.parquet`. An optional `grain_keys` array names the
+  composite key; otherwise the importer infers a minimal key from dimension-like
+  columns, rejecting numeric measures. `grain_key` remains as a deprecated
+  single-key form. When the file has no `department_code`, the importer adds one
+  populated with the uploader's department. The metadata row lives in
+  `orchestrator.model_source`.
 - `POST /api/v1/model-preview` accepts a draft definition plus selected
   dimensions/measures. It executes an aggregate over allowlisted source columns
-  only, filters on `department_code` from the token (stewards may pass
-  `preview_department_code`), and returns rows, totals and scope metadata.
+  only, filtering on `department_code` from the token (stewards may pass
+  `preview_department_code`), and returns rows, totals and scope metadata. For a
+  CSV source it reads the registered Parquet file.
+- CSV-backed model versions can be created and validated but not published:
+  `POST /model-versions/{id}/publish` and manual refresh return `422` until the
+  scenario/Cube storage slice lands (ADR 0012).
 - Arbitrary SQL, non-allowlisted columns and unsupported aggregations are
   rejected. Join authoring and calculated-expression preview are deferred.
 

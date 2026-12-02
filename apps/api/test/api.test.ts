@@ -61,6 +61,7 @@ test('Thin Orchestrator API end-to-end', async () => {
   const { app } = await buildApp({
     dbPath,
     analyticsDbPath: analyticsPath,
+    modelSourcesDir: path.join(tempDir, 'model-sources'),
     jwtSecret,
     serviceToken,
     jwtIssuer: null,
@@ -190,6 +191,224 @@ test('Thin Orchestrator API end-to-end', async () => {
     assert.equal(stewardAllPreview.statusCode, 200, stewardAllPreview.body);
     assert.equal(String(stewardAllPreview.json().totals.budget), '600.00');
     assert.equal(stewardAllPreview.json().scope.applied, false);
+
+    // ADR 0012: a sample CSV becomes a reusable, department-scoped source that
+    // the model studio can profile and preview. It is not publishable.
+    const csvUpload = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-sources',
+      headers: auth(finance),
+      payload: {
+        name: 'Sample spend',
+        filename: 'sample_spend.csv',
+        csv: [
+          'Financial ID,Transaction Date,Category,Plan Amount,Actual Amount',
+          's1,2026-01-15,software,10.50,11.25',
+          's2,2026-02-15,software,20.00,19.00',
+        ].join('\n'),
+      },
+    });
+    assert.equal(csvUpload.statusCode, 201, csvUpload.body);
+    const csvSource = csvUpload.json();
+    assert.match(csvSource.source_id, /^csv\./);
+    assert.equal(csvSource.kind, 'csv');
+    assert.equal(csvSource.publish_supported, false);
+    assert.equal(csvSource.row_count, 2);
+    assert.deepEqual(csvSource.grain_keys, ['financial_id']);
+    assert.equal(csvSource.grain_unique, true);
+    assert.equal(csvSource.grain_distinct_count, 2);
+    assert.ok(csvSource.columns.some((column: { name: string }) => column.name === 'department_code'));
+    assert.ok(
+      csvSource.columns.some(
+        (column: { name: string; suggested_role: string }) =>
+          column.name === 'plan_amount' && column.suggested_role === 'measure'
+      )
+    );
+
+    const financeSources = await app.inject({
+      method: 'GET',
+      url: '/api/v1/model-sources',
+      headers: auth(finance),
+    });
+    assert.equal(financeSources.statusCode, 200, financeSources.body);
+    assert.ok(
+      financeSources.json().data.some(
+        (source: { source_id: string }) => source.source_id === csvSource.source_id
+      )
+    );
+
+    const hrSources = await app.inject({
+      method: 'GET',
+      url: '/api/v1/model-sources',
+      headers: auth(hr),
+    });
+    assert.equal(hrSources.statusCode, 200, hrSources.body);
+    assert.ok(
+      hrSources.json().data.every(
+        (source: { source_id: string }) => source.source_id !== csvSource.source_id
+      )
+    );
+
+    // A coincidentally unique measure must not be chosen as the grain. This
+    // file is unique only at (leg_id, travel_class); period is constant and
+    // sector is functionally dependent on leg_id.
+    const compositeUpload = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-sources',
+      headers: auth(finance),
+      payload: {
+        name: 'Lounge actuals',
+        filename: 'lounge_actuals.csv',
+        csv: [
+          'period,leg_id,sector,travel_class,passengers_flown_actual',
+          '2026-01,L100,DXB-LHR,Business,101',
+          '2026-01,L100,DXB-LHR,Economy,102',
+          '2026-01,L100,DXB-LHR,First,103',
+          '2026-01,L200,DXB-SIN,Business,104',
+          '2026-01,L200,DXB-SIN,Economy,105',
+          '2026-01,L200,DXB-SIN,First,106',
+          '2026-01,L300,LHR-JFK,Business,107',
+          '2026-01,L300,LHR-JFK,Economy,108',
+          '2026-01,L300,LHR-JFK,First,109',
+          '2026-01,L400,LHR-DXB,Economy,110',
+        ].join('\n'),
+      },
+    });
+    assert.equal(compositeUpload.statusCode, 201, compositeUpload.body);
+    const compositeSource = compositeUpload.json();
+    assert.deepEqual(compositeSource.grain_keys, ['leg_id', 'travel_class']);
+    assert.equal(compositeSource.grain_unique, true);
+    assert.equal(compositeSource.grain_distinct_count, 10);
+    assert.equal(compositeSource.row_count, 10);
+    assert.ok(
+      !compositeSource.grain_keys.includes('passengers_flown_actual'),
+      'A measure must not be inferred as the grain'
+    );
+
+    const compositeDefinition = {
+      schema_version: '1.0',
+      source: { source_id: compositeSource.source_id },
+      access: { row_level_field: 'department_code' },
+      grain: compositeSource.grain_keys,
+      dimensions: [
+        { code: 'department_code', name: 'Department', data_type: 'string', expression: 'department_code' },
+        { code: 'leg_id', name: 'Leg', data_type: 'string', expression: 'leg_id' },
+        { code: 'travel_class', name: 'Travel class', data_type: 'string', expression: 'travel_class' },
+      ],
+      measures: [
+        {
+          code: 'passengers',
+          name: 'Passengers flown',
+          aggregation: 'sum',
+          expression: 'passengers_flown_actual',
+          format: 'number',
+        },
+      ],
+    };
+    const compositeModel = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: auth(finance),
+      payload: {
+        name: 'Lounge actuals model',
+        code: 'lounge_actuals_model',
+        visibility: 'department',
+        definition: compositeDefinition,
+      },
+    });
+    assert.equal(compositeModel.statusCode, 201, compositeModel.body);
+    const compositeVersionId = compositeModel.json().latest_version.model_version_id;
+    const compositeVersion = await app.inject({
+      method: 'GET',
+      url: `/api/v1/model-versions/${compositeVersionId}`,
+      headers: auth(finance),
+    });
+    assert.equal(compositeVersion.statusCode, 200, compositeVersion.body);
+    assert.deepEqual(compositeVersion.json().definition.grain, ['leg_id', 'travel_class']);
+    const compositeValidated = await app.inject({
+      method: 'POST',
+      url: `/api/v1/model-versions/${compositeVersionId}/validate`,
+      headers: auth(finance),
+    });
+    assert.equal(compositeValidated.statusCode, 200, compositeValidated.body);
+    assert.equal(compositeValidated.json().valid, true);
+
+    const csvDefinition = {
+      schema_version: '1.0',
+      source: { source_id: csvSource.source_id },
+      access: { row_level_field: 'department_code' },
+      dimensions: [
+        { code: 'department_code', name: 'Department', data_type: 'string', expression: 'department_code' },
+        { code: 'category', name: 'Category', data_type: 'string', expression: 'category' },
+      ],
+      measures: [
+        {
+          code: 'plan',
+          name: 'Plan',
+          aggregation: 'sum',
+          expression: 'plan_amount',
+          format: 'currency',
+          currency_code: 'USD',
+        },
+      ],
+    };
+
+    const csvPreview = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-preview',
+      headers: auth(finance),
+      payload: { definition: csvDefinition, group_by: ['category'], measures: ['plan'] },
+    });
+    assert.equal(csvPreview.statusCode, 200, csvPreview.body);
+    assert.equal(csvPreview.json().row_count, 2);
+    assert.equal(String(csvPreview.json().totals.plan), '30.50');
+
+    const csvPreviewDenied = await app.inject({
+      method: 'POST',
+      url: '/api/v1/model-preview',
+      headers: auth(hr),
+      payload: { definition: csvDefinition, group_by: ['category'], measures: ['plan'] },
+    });
+    assert.equal(csvPreviewDenied.statusCode, 403, csvPreviewDenied.body);
+
+    const csvModel = await app.inject({
+      method: 'POST',
+      url: '/api/v1/models',
+      headers: auth(finance),
+      payload: {
+        name: 'Sample spend model',
+        code: 'sample_spend_model',
+        visibility: 'department',
+        definition: csvDefinition,
+      },
+    });
+    assert.equal(csvModel.statusCode, 201, csvModel.body);
+    const csvVersionId = csvModel.json().latest_version.model_version_id;
+    const csvValidated = await app.inject({
+      method: 'POST',
+      url: `/api/v1/model-versions/${csvVersionId}/validate`,
+      headers: auth(finance),
+    });
+    assert.equal(csvValidated.statusCode, 200, csvValidated.body);
+    assert.equal(csvValidated.json().valid, true);
+
+    const csvVersion = await app.inject({
+      method: 'GET',
+      url: `/api/v1/model-versions/${csvVersionId}`,
+      headers: auth(finance),
+    });
+    assert.equal(csvVersion.statusCode, 200, csvVersion.body);
+    const csvPublish = await app.inject({
+      method: 'POST',
+      url: `/api/v1/model-versions/${csvVersionId}/publish`,
+      headers: {
+        ...auth(finance),
+        'if-match': csvVersion.headers.etag as string,
+        'idempotency-key': 'csv-publish-denied',
+      },
+    });
+    assert.equal(csvPublish.statusCode, 422, csvPublish.body);
+    assert.match(csvPublish.json().detail, /CSV-backed model sources/i);
 
     const unsafePreview = await app.inject({
       method: 'POST',

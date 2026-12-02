@@ -16,6 +16,7 @@
     "seed": "tsx scripts/seed.ts",
     "promote-cube-schema": "tsx scripts/promote-cube-schema.ts",
     "backfill-semantic": "tsx scripts/backfill-semantic-models.ts",
+    "reprofile-grains": "tsx scripts/reprofile-csv-grains.ts",
     "token": "tsx scripts/mint-token.ts",
     "worker": "tsx scripts/scenario-worker.ts",
     "test": "tsx --test test/**/*.test.ts"

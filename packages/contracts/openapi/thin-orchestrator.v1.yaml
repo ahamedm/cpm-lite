@@ -194,12 +194,12 @@ paths:
     get:
       tags: [Models]
       operationId: listModelSources
-      summary: List governed sources available for model authoring
+      summary: List governed and uploaded sources available for model authoring
       x-implementation-slice: 1
       x-required-roles: [business_user, steward, data_engineer, admin]
       responses:
         '200':
-          description: Governed sources with column profiles.
+          description: Sources with real column profiles. CSV uploads are department-scoped and preview-only.
           content:
             application/json:
               schema:
@@ -210,16 +210,53 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+    post:
+      tags: [Models]
+      operationId: uploadModelSource
+      summary: Register a reusable model source from a sample CSV
+      description: >
+        Parses the CSV header row as column names, infers column types, and
+        materialises the rows as a Parquet file. When the file has no
+        department_code column, one is added with the uploader's department so
+        the existing row-level access policy still applies. CSV sources are
+        authoring and preview only; they cannot be published to Cube in this
+        slice.
+      x-implementation-slice: 1
+      x-required-roles: [business_user, steward, data_engineer, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelSourceUploadRequest'
+      responses:
+        '201':
+          description: The registered source with its inferred column profile.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelSource'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
 
   /api/v1/model-preview:
     post:
       tags: [Models]
       operationId: previewModel
-      summary: Preview a draft model against its governed source
+      summary: Preview a draft model against its governed or uploaded source
       description: >
-        Executes a read-only aggregate query against the governed source with
-        the caller's department scope. Only allowlisted source columns and
-        aggregations are accepted; arbitrary expressions are rejected.
+        Executes a read-only aggregate query against the source with the
+        caller's department scope. Only allowlisted source columns and
+        aggregations are accepted; arbitrary expressions are rejected. CSV
+        sources are read from their Parquet file.
       x-implementation-slice: 1
       x-required-roles: [business_user, steward, data_engineer, admin]
       requestBody:
@@ -2338,6 +2375,10 @@ components:
       $ref: './schemas/models.yaml#/ModelPublishResponse'
     ModelSourceList:
       $ref: './schemas/models.yaml#/ModelSourceList'
+    ModelSourceUploadRequest:
+      $ref: './schemas/models.yaml#/ModelSourceUploadRequest'
+    ModelSource:
+      $ref: './schemas/models.yaml#/ModelSource'
     ModelPreviewRequest:
       $ref: './schemas/models.yaml#/ModelPreviewRequest'
     ModelPreview:

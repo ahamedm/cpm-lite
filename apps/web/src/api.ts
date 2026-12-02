@@ -219,6 +219,18 @@ export const getModel = (token: string, id: string) => get<Model>(`/api/v1/model
 export const listModelSources = (token: string) =>
   list<ModelSource>('/api/v1/model-sources', { limit: 50 }, { token });
 
+export const uploadModelSource = (
+  token: string,
+  body: {
+    csv: string;
+    name?: string;
+    filename?: string;
+    description?: string | null;
+    grain_keys?: string[];
+    grain_key?: string;
+  }
+) => post<ModelSource>('/api/v1/model-sources', body, { token });
+
 export const previewModel = (
   token: string,
   body: {

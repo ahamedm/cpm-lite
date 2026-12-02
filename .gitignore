@@ -9,6 +9,8 @@ data/*.duckdb.wal
 data/staging/
 data/.duckdb-extensions/
 data/results/
+# Uploaded CSV model sources (Parquet); metadata lives in the OLTP registry
+data/model-sources/
 # Dynamic Cube schema snapshots (regenerated from the model registry)
 data/cube-schema/
 

@@ -468,12 +468,15 @@ ModelSource:
     - name
     - description
     - grain
-    - grain_key
+    - grain_keys
     - grain_unique
+    - grain_distinct_count
     - row_count
     - refreshed_at
     - columns
     - relationships
+    - kind
+    - publish_supported
   properties:
     source_id:
       type: string
@@ -484,10 +487,19 @@ ModelSource:
       type: string
     grain:
       type: string
-    grain_key:
-      type: string
+    grain_keys:
+      type: array
+      minItems: 1
+      maxItems: 20
+      items:
+        type: string
+      description: Composite key columns that identify one row; e.g. ["leg_id", "travel_class"].
     grain_unique:
       type: boolean
+    grain_distinct_count:
+      type: integer
+      minimum: 0
+      description: Distinct count of the full grain_keys combination.
     row_count:
       type: integer
       minimum: 0
@@ -502,6 +514,48 @@ ModelSource:
       type: array
       items:
         $ref: '#/ModelSourceRelationship'
+    kind:
+      type: string
+      enum: [governed, csv]
+      description: CSV sources are scoped to the uploader's department and preview-only.
+    publish_supported:
+      type: boolean
+      description: False for CSV sources; publish and scenario execution are deferred.
+
+ModelSourceUploadRequest:
+  type: object
+  additionalProperties: false
+  required: [csv]
+  properties:
+    csv:
+      type: string
+      minLength: 1
+      maxLength: 5242880
+      description: Raw CSV text. The first row provides the column names.
+    name:
+      type: string
+      minLength: 1
+      maxLength: 200
+      description: Optional source name; derived from the filename when absent.
+    filename:
+      type: string
+      maxLength: 255
+      examples: ['department_spend.csv']
+    description:
+      type: [string, 'null']
+      maxLength: 1000
+    grain_keys:
+      type: array
+      maxItems: 20
+      items:
+        type: string
+        pattern: '^[A-Za-z_][A-Za-z0-9_ ]*$'
+      description: Optional composite grain key; inferred from dimension-like columns when absent.
+    grain_key:
+      type: string
+      deprecated: true
+      pattern: '^[A-Za-z_][A-Za-z0-9_ ]*$'
+      description: Deprecated single-key form. Use grain_keys.
 
 ModelSourceList:
   type: object
