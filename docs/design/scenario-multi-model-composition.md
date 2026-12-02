@@ -1,7 +1,9 @@
 # Design Note — Multi-model composition for scenarios
 
-- **Status:** Draft — analysis. Option A accepted as the MVP direction in
-  ADR 0011; A1 is the MVP slice, A2 follows. Not implemented.
+- **Status:** Analysis note. Option A accepted as the MVP direction in ADR 0011
+  (2026-11-26); A1 (multiple datasets and lookup joins in one model version) is
+  implemented, A2 (pinned cross-version reference-model joins) remains
+  outstanding.
 - **Date:** 2026-11-26
 - **Audience:** CPM Lite engineering, FP&A, Data Engineering
 - **Related:** ADR 0007 (derived columns and reference-model joins, Proposed),
